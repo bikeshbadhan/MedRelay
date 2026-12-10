@@ -12,7 +12,7 @@ const holdoutStart = plus(end, -7);
 
 function benchmark(title, series) {
   const summaries = ['Legacy selector', 'Trained model', 'Updated selector'].map(model =>
-    ({ model, selectedTrained: 0, absoluteError: 0, days: 0, cases: 0, hits: 0, missed: 0, falseAlarms: 0, noAlert: 0, lead: 0, dateError: 0 }));
+    ({ model, selectedTrained: 0, absoluteError: 0, squaredError: 0, signedError: 0, observedUnits: 0, days: 0, cases: 0, hits: 0, missed: 0, falseAlarms: 0, noAlert: 0, lead: 0, dateError: 0 }));
   let seriesCount = 0;
   for (const rows of series) {
     const train = rows.filter(r => r.date < holdoutStart).sort((a, b) => a.date.localeCompare(b.date));
@@ -30,7 +30,13 @@ function benchmark(title, series) {
       const s = summaries[i];
       if (i === 1 || (i === 2 && selected.method === 'Regularized trend and weekday model')) s.selectedTrained++;
       const predictions = test.map(r => predictors[i](r.date));
-      s.absoluteError += total(predictions.map((v, j) => Math.abs(v - actual[j])));
+      for (const [index, prediction] of predictions.entries()) {
+        const error = prediction - actual[index];
+        s.absoluteError += Math.abs(error);
+        s.squaredError += error * error;
+        s.signedError += error;
+        s.observedUnits += actual[index];
+      }
       s.days += test.length;
       for (const stock of budgets) {
         s.cases++;
@@ -50,7 +56,8 @@ function benchmark(title, series) {
   }
   if (!seriesCount) throw new Error('No complete benchmark series');
   return { title, seriesCount, models: summaries.map(s => ({
-    model: s.model, selectedTrained: s.selectedTrained, demandMAE: avg(s.absoluteError, s.days), cases: s.cases,
+    model: s.model, selectedTrained: s.selectedTrained, demandMAE: avg(s.absoluteError, s.days), demandRMSE: Number(Math.sqrt(s.squaredError / s.days).toFixed(3)),
+    biasUnitsPerDay: avg(s.signedError, s.days), wapePercent: avg(100 * s.absoluteError, s.observedUnits), cases: s.cases,
     hits: s.hits, missed: s.missed, falseAlarms: s.falseAlarms, noAlert: s.noAlert,
     averageWarningLeadDaysOnHits: avg(s.lead, s.hits),
     averageStockoutDateErrorDaysOnHits: avg(s.dateError, s.hits)

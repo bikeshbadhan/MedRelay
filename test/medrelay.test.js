@@ -450,3 +450,182 @@ test('healthz, role-based auth, audit log, and backup/restore work end-to-end', 
     store.db.close();
   }
 });
+
+test('route capacity, simulated cost and minimum shelf life constrain allocations', () => {
+  const store = openStore(':memory:');
+  try {
+    seed(store);
+    const route = { from: 'B', to: 'A', days: 2, capacity: 4, costPerUnitCents: 3, minShelfDays: 7 };
+    store.save('routes', route);
+    const plan = analyze(store.snapshot(), start);
+    assert.equal(plan.proposals.length, 1);
+    const [offer] = plan.proposals;
+    assert.equal(offer.quantity, 4);
+    assert.equal(offer.lot, 'BASE');
+    assert.equal(offer.simulatedCostCents, 12);
+    assert.equal(offer.shelfLifeAtArrival, 28);
+    store.put('transfers', 'test', { ...offer, id: 'test', status: 'approved' });
+    assert.equal(analyze(store.snapshot(), start).proposals.length, 0);
+    store.importCsv('routes', 'from,to,days\nB,A,2');
+    assert.equal(store.get('routes', 'B|A').days, 2);
+  } finally { store.db.close(); }
+});
+
+test('invalid restored reservations roll back the entire backup', () => {
+  const store = openStore(':memory:');
+  try {
+    seed(store);
+    const before = store.snapshot();
+    const backup = store.exportBackup();
+    const [proposal] = analyze(before, start).proposals;
+    backup.records.transfers.push({ ...proposal, id: 'oversized', status: 'approved', quantity: 1000 });
+    assert.throws(() => store.restoreBackup(backup), /reservation exceeds/);
+    assert.deepEqual(store.snapshot(), before);
+  } finally { store.db.close(); }
+});
+
+test('implicit session keys are isolated between auth instances', () => {
+  const config = { viewerKey: 'fixture', sessionSecret: '' };
+  const first = createAuth(config);
+  const token = first.signSession(first.matchKey('fixture'));
+  const request = { headers: { cookie: 'medrelay_session=' + token } };
+  assert.equal(first.authenticate(request).role, 'viewer');
+  assert.equal(createAuth(config).authenticate(request), null);
+});
+
+test('expiry on the final watch date includes unused stock and zero-demand coverage stays undefined', () => {
+  const store = openStore(':memory:');
+  try {
+    seed(store);
+    for (let i = 1; i <= 28; i++) store.save('demand', { facility: 'A', product: 'X', date: plus(start, -i), quantity: 0 });
+    const plan = analyze(store.snapshot(), start);
+    assert.equal(plan.matrix.find(row => row.facility === 'A').daysOfCover, null);
+    assert.equal(plan.expiry.find(row => row.facility === 'A' && row.lot === 'BASE').projectedWaste, 20);
+  } finally { store.db.close(); }
+});
+
+test('decision answers cite computed transfer, procurement and shortage evidence', () => {
+  const store = openStore(':memory:');
+  try {
+    loadScenario(store, 'three-facility', start);
+    const snapshot = store.snapshot();
+    const plan = analyze(snapshot, start);
+    const transfer = answerQuestion('Which transfers?', snapshot, plan);
+    for (const p of plan.proposals) assert.ok(transfer.citations.includes('Transfer:' + p.from + '->' + p.to + '/' + p.lot));
+    const purchase = answerQuestion('What to buy?', snapshot, plan);
+    for (const p of plan.procurementPlan.filter(p => p.recommendedQty)) assert.ok(purchase.answer.includes('order ' + p.recommendedQty + ' units'));
+    const summary = answerQuestion('Summary', snapshot, plan);
+    assert.ok(summary.answer.includes(plan.decisions.headline));
+    clearStore(store);
+    const empty = store.snapshot();
+    const blank = analyze(empty, start);
+    for (const q of ['expiry', 'transfer', 'order']) assert.deepEqual(answerQuestion(q, empty, blank).citations, []);
+  } finally { store.db.close(); }
+});
+
+test('HTTP validation, inbound receipt and audit preserve inventory on rejected requests', async () => {
+  const store = openStore(':memory:');
+  seed(store);
+  const server = createServer(store, { auth: createAuth({ openAccess: true }) });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const post = (path, body, headers = {}) => fetch(base + path, {
+    method: 'POST', body, headers: { 'Content-Type': 'application/json', ...headers }
+  });
+  try {
+    assert.equal((await fetch(base + '/')).status, 200);
+    assert.equal((await post('/api/record', '{')).status, 400);
+    assert.equal((await post('/api/record', '[]')).status, 400);
+    assert.equal((await post('/api/record', '{}', { Origin: 'https://unrelated.invalid' })).status, 403);
+    assert.equal((await post('/api/record', '{}', { 'Content-Type': 'text/plain' })).status, 415);
+    assert.equal((await post('/api/inbound/receive', '{"ref":"P1"}')).status, 200);
+    assert.equal(store.get('batches', 'A|X|NEW').quantity, 35);
+    assert.equal((await post('/api/inbound/receive', '{"ref":"P1"}')).status, 404);
+    assert.equal(store.get('batches', 'A|X|NEW').quantity, 35);
+    assert.ok(store.listAudit().some(entry => entry.action === 'inbound.receive'));
+    const imported = await post('/api/import', JSON.stringify({ kind: 'routes', csv: 'from,to,days\nC,B,3' }));
+    assert.equal(imported.status, 200);
+    assert.equal(store.get('routes', 'C|B').days, 3);
+    assert.equal((await post('/api/unknown', '{}')).status, 404);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    store.db.close();
+  }
+});
+
+test('empirical lead-time reserve ignores incomplete windows and retains the policy floor', () => {
+  const { safetyStock } = require('../src/safety-stock');
+  const history = [2, 2, 3, 3, 10, 10, 2, 2, 3, 3].map((quantity, i) => ({ date: plus(start, -i - 1), quantity }));
+  const policy = { reserve: 1, servicePercent: 95, leadDays: 2 };
+  assert.equal(safetyStock(history, start, policy), 12);
+  assert.equal(safetyStock(history.slice(1), start, policy), 1);
+  assert.equal(safetyStock(history, start, { ...policy, reserve: 20 }), 20);
+});
+
+test('cold-chain restrictions, observed lost demand and pack rounding affect the same plan', () => {
+  const store = openStore(':memory:');
+  try {
+    seed(store);
+    store.save('products', { ...store.get('products', 'X'), handling: 'cold-chain' });
+    store.save('policies', { facility: 'A', product: 'X', reserve: 3, leadDays: 5, packSize: 8, minimumOrder: 32 });
+    for (let i = 1; i <= 28; i++) store.save('demand', { facility: 'A', product: 'X', date: plus(start, -i), quantity: 5, unmetDemand: 2 });
+    const plan = analyze(store.snapshot(), start);
+    const alert = plan.alerts.find(a => a.facility === 'A');
+    assert.equal(alert.avgDailyDemand, 7);
+    assert.equal(plan.proposals.length, 0);
+    assert.ok(alert.evaluatedDonors.some(d => /cold-chain/.test(d.reason)));
+    const purchase = plan.procurementPlan.find(p => p.facility === 'A');
+    assert.equal(purchase.recommendedQty, 8 * Math.ceil(Math.max(32, purchase.residual) / 8));
+    store.save('routes', { from: 'B', to: 'A', days: 1, handling: 'cold-chain' });
+    assert.ok(analyze(store.snapshot(), start).proposals.length);
+  } finally { store.db.close(); }
+});
+
+test('quarantined lots cannot satisfy demand, leave a donor or receive more stock in the plan', () => {
+  const store = openStore(':memory:');
+  try {
+    seed(store);
+    for (const batch of store.snapshot().batches.filter(b => b.facility === 'B')) {
+      store.save('batches', { ...batch, stockStatus: 'quarantined', receiptDate: plus(start, -2) });
+    }
+    const plan = analyze(store.snapshot(), start);
+    assert.equal(plan.proposals.filter(p => p.from === 'B').length, 0);
+    assert.equal(plan.matrix.find(m => m.facility === 'B').onHand, 0);
+    assert.equal(plan.alerts.find(a => a.facility === 'B').firstShort, start);
+    assert.throws(() => store.save('batches', { ...store.snapshot().batches[0], receiptDate: plus(start, 10) }), /receipt date/);
+  } finally { store.db.close(); }
+});
+
+test('competing recipients share the available donor lot and proposals preserve reported stock', () => {
+  const store = openStore(':memory:');
+  try {
+    seed(store);
+    store.save('facilities', { code: 'D', name: 'Second recipient' });
+    store.save('policies', { facility: 'D', product: 'X', leadDays: 3, reserve: 0 });
+    store.save('batches', { facility: 'D', product: 'X', lot: 'D1', expiry: plus(start, 28), quantity: 15 });
+    store.save('routes', { from: 'B', to: 'D', days: 1 });
+    for (let i = 1; i <= 28; i++) store.save('demand', { facility: 'D', product: 'X', date: plus(start, -i), quantity: 5 });
+    const snapshot = store.snapshot();
+    const plan = analyze(snapshot, start);
+    const shipped = plan.proposals.filter(p => p.from === 'B');
+    const units = shipped.reduce((sum, p) => sum + p.quantity, 0);
+    assert.ok(units > 0);
+    assert.ok(units <= 85 - 14 - 30);
+    for (const lot of snapshot.batches.filter(b => b.facility === 'B')) {
+      assert.ok(shipped.filter(p => p.lot === lot.lot).reduce((sum, p) => sum + p.quantity, 0) <= lot.quantity);
+    }
+    assert.equal(plan.matrix.find(m => m.facility === 'B').onHand, 85);
+    assert.equal(plan.matrix.find(m => m.facility === 'B').proposedOutQty, units);
+    assert.deepEqual(snapshot, store.snapshot());
+  } finally { store.db.close(); }
+});
+
+test('forecast origin excludes future observations and preserves observed zero days', () => {
+  const rows = Array.from({ length: 42 }, (_, i) => ({ date: plus(start, -42 + i), quantity: i % 7 === 1 ? 7 : 0 }));
+  const expected = forecast(rows, start);
+  const withFuture = forecast([...rows, { date: start, quantity: 1000000 }], start);
+  assert.deepEqual(expected.models, withFuture.models);
+  for (let i = 0; i < 7; i++) assert.equal(withFuture.predict(plus(start, i)), expected.predict(plus(start, i)));
+  assert.equal(expected.predict(start), 0);
+  assert.equal(expected.predict(plus(start, 1)), 7);
+});

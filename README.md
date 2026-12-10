@@ -137,7 +137,7 @@ Measured on one local machine with Node.js 25, using alternating runs on the sam
 | `HOST` | `0.0.0.0` |
 | `PORT` | Assigned automatically by Render (`4177` locally) |
 | `MEDRELAY_DB` | `/tmp/inventory.sqlite` on Render free tier (`.data/inventory.sqlite` locally) |
-| `MEDRELAY_OPEN_ACCESS` | The blueprint sets `true` for synthetic evaluation. Every visitor gets admin access without signing in. For protected hosting, leave it unset or set it to `false` **and** configure credentials. |
+| `MEDRELAY_OPEN_ACCESS` | The blueprint requires credentials. Open access is available for local synthetic demonstrations. |
 | `MEDRELAY_AUTO_SEED` | Optional: `three-facility` or `regional-network`. Seeds Simulation only. |
 
 For protected hosting, set a non-placeholder `MEDRELAY_ADMIN_KEY` (24+ characters) and `SESSION_SECRET` (32+ characters). Operator and viewer keys are optional. [`.env.example`](.env.example) is a reference; `npm start` reads process environment variables and does not load a `.env` file by itself. Set secrets in the host’s environment, not in Git.
@@ -146,3 +146,9 @@ For protected hosting, set a non-placeholder `MEDRELAY_ADMIN_KEY` (24+ character
 - **Simulation** is admin-only and shared by admins on the same server. It resets on restart, never writes to Operations, and creates slips marked not valid for authorization.
 
 Use only synthetic data with the open-access blueprint. Simulation is shared across visitors, so reload the preset before presenting if someone has changed it. Never commit credentials, database files, or exports of real inventory.
+
+## Cloudflare deployment and engineering evidence
+
+Use the SQLite-backed Workers deployment described in [DEPLOYMENT.md](DEPLOYMENT.md). See [EVALUATION_REPORT.md](EVALUATION_REPORT.md) for measured results and [REQUIREMENTS.md](REQUIREMENTS.md) for feature-to-test traceability.
+
+For judging, use the simulation-only demo key. Network coordination and named facility memberships are described in [SECURITY.md](SECURITY.md).

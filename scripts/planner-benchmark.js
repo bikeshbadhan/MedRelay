@@ -2,7 +2,7 @@
 
 const { performance } = require('node:perf_hooks');
 const { openStore } = require('../src/data');
-const { analyze } = require('../src/planner');
+const { analyze, forecast } = require('../src/planner');
 const { loadScenario } = require('../src/scenarios');
 
 const START = '2026-12-05';
@@ -37,8 +37,12 @@ function fixture(scenario, copies = 1) {
   }
 }
 
-function measure(run, snapshot, iterations = 7) {
+function measure(run, snapshot, iterations = 41) {
+  const firstStart = performance.now();
   run(snapshot, START);
+  const first = performance.now() - firstStart;
+  for (let i = 0; i < 5; i++) run(snapshot, START);
+  const initialHeap = process.memoryUsage().heapUsed;
   const times = [];
   for (let i = 0; i < iterations; i++) {
     const start = performance.now();
@@ -46,15 +50,27 @@ function measure(run, snapshot, iterations = 7) {
     times.push(performance.now() - start);
   }
   times.sort((a, b) => a - b);
-  return Number(times[Math.floor(times.length / 2)].toFixed(1));
+  const ms = n => Number(n.toFixed(2));
+  return { firstMs: ms(first), medianMs: ms(times[Math.floor(times.length / 2)]),
+    p95Ms: ms(times[Math.ceil(0.95 * times.length) - 1]), maxMs: ms(times.at(-1)),
+    heapDeltaBytes: process.memoryUsage().heapUsed - initialHeap };
 }
 
 if (require.main === module) {
-  for (const [scenario, copies] of [['three-facility', 1], ['regional-network', 1], ['regional-network', 5]]) {
+  for (const [scenario, copies] of [['three-facility', 1], ['regional-network', 1], ['regional-network', 5], ['regional-network', 12]]) {
     const snapshot = fixture(scenario, copies);
+    const histories = new Map();
+    for (const record of snapshot.demand) {
+      const id = record.facility + '|' + record.product;
+      if (!histories.has(id)) histories.set(id, []);
+      histories.get(id).push(record);
+    }
+    const fitForecasts = () => {
+      for (const rows of histories.values()) forecast(rows, START);
+    };
     console.log(JSON.stringify({
       scenario, facilities: snapshot.facilities.length, demandRows: snapshot.demand.length,
-      iterations: 7, medianMs: measure(analyze, snapshot)
+      iterations: 41, forecastFit: measure(fitForecasts, snapshot), fullPlan: measure(analyze, snapshot)
     }));
   }
 }

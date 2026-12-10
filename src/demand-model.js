@@ -2,6 +2,7 @@
 
 const dateMetaCache = new Map();
 
+/** @param {string} iso */
 function getDateMeta(iso) {
   let meta = dateMetaCache.get(iso);
   if (!meta) {
@@ -15,6 +16,7 @@ function getDateMeta(iso) {
 
 // Ridge regression: intercept, time trend and six weekday indicators.
 // Predict from the forecast origin without feeding future observed demand back in.
+/** @param {Array<{date:string, quantity:number}>} rows @returns {(iso:string) => number} */
 function trainDemandModel(rows) {
   const origin = getDateMeta(rows[rows.length - 1].date).dayNum;
   const n = 8;

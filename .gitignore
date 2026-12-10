@@ -4,3 +4,11 @@ node_modules/
 *.sqlite-shm
 *.sqlite-wal
 .env
+
+dist/
+.wrangler/
+.dev.vars
+coverage/
+reports/
+.stryker-tmp/
+.instrumented-*/

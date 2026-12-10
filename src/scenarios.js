@@ -1,5 +1,5 @@
 "use strict";
-const { plus } = require('./data');
+const { plus } = require('./dates');
 
 function seedDemand(store, facility, product, start, pattern, days = 35) {
   for (let i = 1; i <= days; i++) {
@@ -34,7 +34,7 @@ function loadScenario(store, scenarioId, start) {
       ];
       const products = [
         { code: 'MED-X', name: 'Medicine X · Essential Antibiotic', strength: '500mg', form: 'Tablet Pack' },
-        { code: 'MED-Y', name: 'Medicine Y · Insulin Glargine', strength: '100U/mL', form: 'Vial' },
+        { code: 'MED-Y', name: 'Medicine Y · Insulin Glargine', strength: '100U/mL', form: 'Vial', handling: 'cold-chain', criticality: 'critical' },
         { code: 'MED-Z', name: 'Medicine Z · Oral Rehydration Salts', strength: '20.5g', form: 'Sachet' }
       ];
       for (const f of facilities) store.save('facilities', f);
@@ -97,7 +97,7 @@ function loadScenario(store, scenarioId, start) {
         { from: 'FAC-C', to: 'FAC-A', days: 2 },
         { from: 'FAC-A', to: 'FAC-C', days: 2 }
       ];
-      for (const r of routes) store.save('routes', r);
+      for (const r of routes) store.save('routes', { handling: 'cold-chain', capacity: 100, minShelfDays: 1, costPerUnitCents: 2 * r.days, ...r });
 
       store.save('inbound', {
         ref: 'PO-AX-08',
@@ -121,7 +121,7 @@ function loadScenario(store, scenarioId, start) {
     ];
     const products = [
       { code: 'AMOX', name: 'Amoxicillin', strength: '500mg', form: 'Capsule Pack' },
-      { code: 'INSU', name: 'Insulin Regular', strength: '100IU/mL', form: 'Vial' },
+      { code: 'INSU', name: 'Insulin Regular', strength: '100IU/mL', form: 'Vial', handling: 'cold-chain', criticality: 'critical' },
       { code: 'OXYT', name: 'Oxytocin', strength: '10IU/mL', form: 'Ampoule' },
       { code: 'EPIN', name: 'Epinephrine', strength: '1mg/mL', form: 'Ampoule' },
       { code: 'CEFT', name: 'Ceftriaxone', strength: '1g', form: 'Powder Vial' },
@@ -208,7 +208,7 @@ function loadScenario(store, scenarioId, start) {
       { from: 'SDP', to: 'CGH', days: 1 },
       { from: 'WED', to: 'CGH', days: 2 }
     ];
-    for (const r of routes) store.save('routes', r);
+    for (const r of routes) store.save('routes', { handling: 'cold-chain', capacity: 100, minShelfDays: 1, costPerUnitCents: 2 * r.days, ...r });
 
     store.save('inbound', {
       ref: 'PO-NRC-AMX9',

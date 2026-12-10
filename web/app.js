@@ -16,6 +16,7 @@ const themeKey = 'medrelay-theme';
 
 function setTheme(theme) {
   document.documentElement.dataset.theme = theme;
+  themeSwitch.setAttribute('aria-label', 'Appearance ' + (theme === 'light' ? 'Light mode' : 'Dark mode'));
   themeSwitch.setAttribute('aria-pressed', String(theme === 'light'));
 }
 
@@ -32,7 +33,7 @@ function setMobileMenu(open) {
   viewsNav.classList.toggle('mobile-open', open);
 }
 workspaceMenu.addEventListener('click', () => setMobileMenu(workspaceMenu.getAttribute('aria-expanded') !== 'true'));
-viewsNav.addEventListener('keydown', e => {
+workspaceMenu.closest('aside').addEventListener('keydown', e => {
   if (e.key !== 'Escape' || workspaceMenu.getAttribute('aria-expanded') !== 'true') return;
   setMobileMenu(false);
   if (workspaceMenu.getClientRects().length) workspaceMenu.focus();
@@ -55,7 +56,7 @@ const examples = {
   batches: 'Track usable and expired lots separately. Quantity is the current physical count, including reserved units.',
   demand: 'Enter historical daily requested units (including zero-demand days).',
   inbound: 'A future arrival date is a planned supplier receipt, not usable inventory on hand yet.',
-  routes: 'Transport routes are directional. Enter estimated calendar transit days.'
+  routes: 'Routes are directional. Optional simulated limits specify units per departure day, minimum shelf life in days at arrival, and cost in cents per unit.'
 };
 
 const statusLabel = {
@@ -78,7 +79,8 @@ const sectionLabels = {
   reports: ['Reports', 'Review planning outcomes, decision explanations, and activity.'],
   settings: ['Settings', 'Manage simulation controls and operational backups.']
 };
-let mode = 'intelligence';
+const initialView = new URL(location.href).searchParams.get('view');
+let mode = Object.hasOwn(sectionLabels, initialView) ? initialView : 'intelligence';
 let kind = 'facilities';
 let data;
 let plan;
@@ -92,7 +94,7 @@ let sim = { days: 14, demandMultiplier: 1, transitOffset: 0, dayOffset: 0 };
 const esc = x => String(x ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 const panel = (title, body) => '<section class="panel"><h2>' + esc(title) + '</h2>' + body + '</section>';
 const table = (cols, rows, rowHeader = false) =>
-  '<div class="scroll" role="region" tabindex="0" aria-label="' + esc(cols.slice(0, 2).join(' / ') + ' table') + '"><table><thead><tr>' +
+  '<div class="scroll" role="region" tabindex="0" aria-label="' + esc(cols.slice(0, 3).join(' / ') + ' table') + '"><table><thead><tr>' +
   cols.map(c => '<th scope="col">' + esc(c) + '</th>').join('') +
   '</tr></thead><tbody>' +
   rows.map(row => '<tr>' + row.map((c, idx) => (rowHeader && idx === 0 ? '<th scope="row">' + c + '</th>' : '<td>' + c + '</td>')).join('') + '</tr>').join('') +
@@ -101,8 +103,8 @@ const table = (cols, rows, rowHeader = false) =>
 const button = (title, action, idx, cls = '') =>
   '<button type="button" data-action="' + action + '" data-index="' + idx + '"' + (cls ? ' class="' + cls + '"' : '') + '>' + esc(title) + '</button>';
 
-const isAdmin = () => sessionInfo.role === 'admin';
-const isOperator = () => sessionInfo.role === 'operator' || sessionInfo.role === 'admin';
+const isAdmin = () => ['admin', 'demo'].includes(sessionInfo.role);
+const isOperator = () => sessionInfo.role === 'operator' || isAdmin();
 
 async function api(url, body, target = workspace) {
   const endpoint = new URL('/api/' + url, window.location.origin);
@@ -152,7 +154,7 @@ function updateSessionChrome() {
   if (workspacePill.textContent !== workspaceText) workspacePill.textContent = workspaceText;
 
   const showAdminSim = sessionInfo.authenticated && isAdmin();
-  workspaceToggle.classList.toggle('hidden', !showAdminSim);
+  workspaceToggle.classList.toggle('hidden', !showAdminSim || sessionInfo.role === 'demo');
   workspaceToggle.textContent = workspace === 'simulation' ? 'Turn off simulation' : 'Turn on simulation';
   for (const b of simButtons) b.classList.toggle('hidden', !showAdminSim || (b.id === 'reset-db' && workspace !== 'simulation'));
   const signedOut = sessionInfo.authEnabled && !sessionInfo.authenticated;
@@ -163,7 +165,8 @@ function updateSessionChrome() {
 
 async function load() {
   sessionInfo = await api('auth/status');
-  if (!sessionInfo.authenticated || !isAdmin()) workspace = 'operations';
+  if (sessionInfo.role === 'demo') workspace = 'simulation';
+  else if (!sessionInfo.authenticated || !isAdmin()) workspace = 'operations';
   updateSessionChrome();
   if (sessionInfo.authEnabled && !sessionInfo.authenticated) {
     data = null;
@@ -274,11 +277,11 @@ function renderMatrix() {
     const cells = facilities.map(f => {
       const m = map.get(f.code + '|' + p.code);
       if (!m) return '<div class="matrix-cell"><span class="muted">No record</span></div>';
-      const cover = m.daysOfCover === null ? 'No demand' : m.daysOfCover >= 99 ? '99+d cover' : m.daysOfCover + 'd cover';
+      const cover = m.daysOfCover === null ? (m.avgDailyDemand === null ? 'Insufficient history' : 'No forecast demand') : m.daysOfCover >= 99 ? '99+d cover' : m.daysOfCover + 'd cover';
       const moveNote =
         (m.proposedInQty ? '<span class="ok">+' + m.proposedInQty + ' in</span> ' : '') +
         (m.proposedOutQty ? '<span class="muted">-' + m.proposedOutQty + ' out</span> ' : '') +
-        (m.inboundQty ? '<span class="muted">PO +' + m.inboundQty + '</span>' : '');
+        (m.inboundQty ? '<span class="muted">Confirmed inbound +' + m.inboundQty + '</span>' : '');
       return (
         '<div class="matrix-cell status-' + esc(m.status) + '">' +
         '<div class="rowtop"><span class="matrix-qty">' + m.onHand + ' units</span><span class="badge">' + esc(statusLabel[m.status] || m.status) + '</span></div>' +
@@ -425,7 +428,10 @@ function predictions() {
         '<p><strong>' + a.unmet + ' unmet units projected</strong> across ' + plan.days + ' days (' + a.onHand + ' usable unreserved units on hand; ~' + a.avgDailyDemand + '/day via ' + esc(a.method) + ' from ' + a.observations + ' obs). ' +
         (a.remainingAfterProposal !== undefined ? '<span class="' + (a.remainingAfterProposal === 0 ? 'ok' : 'warn') + '">' + a.remainingAfterProposal + ' unmet units remain after proposed transfers.</span>' : '') +
         '</p>' +
-        (a.backtest ? '<p class="muted">7-day holdout MAE: moving average ' + a.backtest.movingAverageMAE.toFixed(2) + ', weekday model ' + a.backtest.weekdayMAE.toFixed(2) + (a.backtest.trainedMAE === null || a.backtest.trainedMAE === undefined ? '' : ', trained model ' + a.backtest.trainedMAE.toFixed(2)) + ' units.</p>' : '') +
+        '<p>Next confirmed arrival: ' + esc(a.nextArrival || 'None scheduled') + ' · Medicine criticality: ' + esc(a.criticality) + '</p>' +
+        '<details><summary>Historical consumption</summary>' + table(['Observation date', 'Recorded consumption', 'Recorded unmet demand'],
+          a.history.map(row => [esc(row.date), row.consumed, row.unmet ?? 'Unrecorded'])) + '</details>' +
+        (a.backtest ? '<p class="muted">7-day holdout MAE: moving average ' + a.backtest.movingAverageMAE.toFixed(2) + ', weekday model ' + a.backtest.weekdayMAE.toFixed(2) + (a.backtest.trainedMAE === null || a.backtest.trainedMAE === undefined ? '' : ', trained model ' + a.backtest.trainedMAE.toFixed(2)) + ' units.</p>' : '<p>History is too short for a holdout error estimate.</p>') +
         renderChart(a) +
         (a.evaluatedDonors?.length
           ? '<div class="donor-list">' + a.evaluatedDonors.map(d =>
@@ -472,9 +478,13 @@ function transfers() {
       '<article class="proposal-card">' +
       '<div class="rowtop"><h3>' + fb(p.from) + ' → ' + fb(p.to) + '</h3><span class="badge">Arrives ' + esc(p.arrival) + ' (' + p.transitDays + 'd transit)</span></div>' +
       '<p><strong>' + p.quantity + ' units</strong> of ' + pb(p.product) + ' · Lot <code>' + esc(p.lot) + '</code> · Expires ' + esc(p.expiry) + '</p>' +
+      '<p>Donor available at dispatch: ' + p.donorBeforeDispatch + ' → ' + (p.donorBeforeDispatch - p.quantity) +
+      ' units. Recipient stock after arrival-day demand: ' + p.recipientAfterConsumptionWithoutTransfer + ' → ' + p.recipientAfterConsumptionWithTransfer + ' units.</p>' +
+      '<p>Departure ' + esc(p.departure) + ' · Shelf life at arrival ' + p.shelfLifeAtArrival + ' days' +
+      (p.simulatedCostCents === null ? '' : ' · Simulated cost ' + p.simulatedCostCents + ' cents') + '</p>' +
       '<p class="muted">Prevents <strong>' + p.prevented + '</strong> unmet units and avoids <strong>' + p.savedExpiry + '</strong> projected expiries. Donor keeps at least <strong>' + p.donorMinimum + '</strong> units (safety reserve: ' + p.reserve + ').</p>' +
       '<div class="actions">' +
-      (canOperate ? button('Approve & reserve stock', 'approve', i, 'primary') : '') +
+      (canOperate ? button('Approve & reserve stock', 'approve', i, 'primary') + button('Decline lot for this route today', 'reject', i) : '') +
       (preview ? '' : button('Authorization slip', 'slip-proposal', i, 'btn-subtle')) +
       '</div></article>'
     ).join('')
@@ -528,7 +538,7 @@ function procurement() {
 
   const procHtml = plan.procurementPlan.length
     ? table(
-      ['Facility', 'Medicine', 'On hand', 'Inbound', 'Proposed in', 'Daily demand', 'Cover', 'Reorder pt', 'Lead time', 'Order by', 'Order qty', 'Uncovered gap', 'Urgency'],
+      ['Facility', 'Medicine', 'On hand', 'Inbound', 'Proposed in', 'Daily demand', 'Cover', 'Reorder pt', 'Lead time', 'Order date', 'Expected delivery', 'Policy reserve', 'Order qty', 'Uncovered gap', 'Urgency'],
       plan.procurementPlan.map(p => [
         fb(p.facility),
         pb(p.product),
@@ -536,10 +546,12 @@ function procurement() {
         p.inboundQty,
         p.proposedInQty,
         p.avgDailyDemand,
-        p.daysOfCover + 'd',
+        p.daysOfCover === null ? 'No forecast demand' : p.daysOfCover + 'd',
         p.reorderPoint,
         p.leadDays + 'd',
-        esc(p.orderByDate),
+        p.recommendedQty ? esc(p.orderByDate) : '—',
+        p.recommendedQty ? esc(p.deliveryDate) : '—',
+        p.reserve,
         '<strong>' + p.recommendedQty + '</strong>',
         p.uncoveredGap ? '<span class="warn">' + p.uncoveredGap + '</span>' : '0',
         '<span class="badge ' + (p.urgency === 'critical' ? 'badge-crit' : p.urgency === 'order-now' ? 'badge-warn' : p.urgency === 'upcoming' ? 'badge-info' : '') + '">' + esc(p.urgency) + '</span>'
@@ -559,8 +571,10 @@ function procurement() {
 function records() {
   const fields = data.kinds[kind];
   const rows = data.records[kind];
-  const canOperate = isOperator();
-  const canAdmin = isAdmin();
+  const localAdmin = sessionInfo.role === 'facility-admin';
+  const facilityEdit = (['batches', 'demand'].includes(kind) && sessionInfo.role === 'facility-inventory') || (localAdmin && ['batches', 'demand', 'policies'].includes(kind));
+  const canOperate = isOperator() || facilityEdit;
+  const canAdmin = isAdmin() || localAdmin && facilityEdit;
 
   const input = k => {
     const lookup = ['facility', 'from', 'to'].includes(k) ? 'facilities' : k === 'product' ? 'products' : null;
@@ -569,8 +583,14 @@ function records() {
         data.records[lookup].map(x => '<option value="' + esc(x.code) + '">' + esc(x.name) + ' (' + esc(x.code) + ')</option>').join('') +
         '</select>';
     }
-    const type = ['expiry', 'arrival', 'date'].includes(k) ? 'date' : ['quantity', 'days', 'reserve', 'leadDays'].includes(k) ? 'number' : 'text';
-    return '<input name="' + k + '" type="' + type + '" required ' + (type === 'number' ? 'min="0" step="1"' : 'maxlength="120"') + '>';
+    if (k === 'stockStatus') return '<select name="stockStatus"><option value="available">Available</option><option value="quarantined">Quarantined</option></select>';
+    if (k === 'handling' || k === 'criticality') {
+      const options = k === 'handling' ? ['ambient', 'cold-chain'] : ['standard', 'critical'];
+      return '<select name="' + k + '"><option value="">Unspecified</option>' +
+        options.map(value => '<option>' + value + '</option>').join('') + '</select>';
+    }
+    const type = ['expiry', 'arrival', 'date', 'receiptDate'].includes(k) ? 'date' : ['quantity', 'days', 'reserve', 'leadDays', 'capacity', 'minShelfDays', 'costPerUnitCents', 'packSize', 'minimumOrder', 'servicePercent', 'unmetDemand'].includes(k) ? 'number' : 'text';
+    return '<input name="' + k + '" type="' + type + '" ' + (['facilityType', 'latitude', 'longitude', 'receiptDate', 'capacity', 'minShelfDays', 'costPerUnitCents', 'inventoryUnit', 'packSize', 'minimumOrder', 'servicePercent', 'unmetDemand'].includes(k) ? '' : 'required ') + (type === 'number' ? 'min="0" step="1"' : 'maxlength="120"') + '>';
   };
 
   const formsHtml = canOperate
@@ -580,12 +600,12 @@ function records() {
         '<form id="record"><div class="fields">' + fields.map(k => '<label>' + esc(k) + input(k) + '</label>').join('') + '</div>' +
         '<button type="submit" class="primary">Save record</button></form><p class="muted">Saving an existing key updates that record.</p>'
       ) +
-      panel(
+      (isOperator() ? panel(
         'Import CSV',
         '<p>Expected header: <code>' + fields.join(',') + '</code></p>' +
         '<form id="import"><label>Choose a CSV file<input name="file" type="file" accept=".csv,text/csv" required></label>' +
         '<div class="actions"><button type="submit" class="primary">Import records</button>' + button('Download CSV template', 'template', 0) + '</div></form>'
-      ) +
+      ) : '') +
       '</div>'
     : '<p class="muted">Signed in as Viewer (read-only). Operator or Admin role required to edit or import inventory data.</p>';
 
@@ -656,12 +676,12 @@ function reports() {
 
 function settings() {
   const scenarioActions = isAdmin()
-    ? '<div class="actions">' + button(workspace === 'simulation' ? 'Turn off simulation' : 'Turn on simulation', 'settings-workspace', 0) +
+    ? '<div class="actions">' + (sessionInfo.role === 'demo' ? '' : button(workspace === 'simulation' ? 'Turn off simulation' : 'Turn on simulation', 'settings-workspace', 0)) +
       button('Load 3-Facility preset', 'load-three', 0) + button('Load Regional preset', 'load-regional', 0) +
       (workspace === 'simulation' ? button('Clear simulation records', 'settings-reset', 0, 'btn-danger') : '') + '</div>'
     : '<p class="muted">Simulation controls are available to admins only.</p>';
   return panel('Simulation workspace',
-    '<p>Presets load into a temporary workspace without changing operational inventory. Simulation records are cleared when the server restarts.</p>' + scenarioActions) +
+    '<p>Presets load into a temporary workspace without changing operational inventory. Use Clear simulation records to reset this workspace.</p>' + scenarioActions) +
     backupSettings();
 }
 
@@ -730,6 +750,9 @@ async function run(fn, message) {
 
 function navigate(next, focusHeading = false) {
   mode = next;
+  const locationUrl = new URL(location.href);
+  locationUrl.searchParams.set('view', mode);
+  history.replaceState(null, '', locationUrl);
   render();
   window.scrollTo(0, 0);
   if (focusHeading) {
@@ -752,7 +775,12 @@ function selectWorkspace(target) {
   plan = null;
   auditEntries = [];
   copilotAnswer = null;
-  if (mode !== 'settings') mode = 'intelligence';
+  if (mode !== 'settings') {
+    mode = 'intelligence';
+    const locationUrl = new URL(location.href);
+    locationUrl.searchParams.delete('view');
+    history.replaceState(null, '', locationUrl);
+  }
   sim = { days: 14, demandMultiplier: 1, transitOffset: 0, dayOffset: 0 };
   updateSessionChrome();
   render();
@@ -887,6 +915,7 @@ content.addEventListener('click', e => {
   }
   if (action === 'slip-proposal') { openSlip(plan.proposals[i], false); return; }
   if (action === 'slip-transfer') { openSlip(data.records.transfers[i], true); return; }
+  if (action === 'reject' && !isWhatIf()) void run(() => api('transfer/reject', plan.proposals[i]), 'Proposal declined. Remaining options recalculated.');
   if (action === 'approve' && !(plan.simulation.readOnly ?? isWhatIf())) void run(() => api('transfer/approve' + planQuery().slice(4), plan.proposals[i]), 'Transfer approved and donor batch reserved.');
   if (action === 'receive' || action === 'cancel') {
     void run(

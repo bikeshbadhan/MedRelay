@@ -1,7 +1,8 @@
 "use strict";
 const crypto = require('node:crypto');
 
-const ROLE_LEVEL = { viewer: 1, operator: 2, admin: 3 };
+const ROLE_LEVEL = { demo: 3, viewer: 1, operator: 2, admin: 3 };
+const { loadMembers } = require('./facility-access');
 const COOKIE_NAME = 'medrelay_session';
 
 function sha256(value) {
@@ -13,7 +14,7 @@ function safeEqual(a, b) {
 }
 
 function parseCookies(header) {
-  const out = {};
+  const out = Object.create(null);
   for (const part of String(header || '').split(';')) {
     const idx = part.indexOf('=');
     if (idx <= 0) continue;
@@ -46,9 +47,11 @@ function createAuth(config = {}) {
   const adminKey = resolveKey(config.adminKey, 'MEDRELAY_ADMIN_KEY');
   const operatorKey = resolveKey(config.operatorKey, 'MEDRELAY_OPERATOR_KEY');
   const viewerKey = resolveKey(config.viewerKey, 'MEDRELAY_VIEWER_KEY');
-  const enabled = Boolean(adminKey || operatorKey || viewerKey);
+  const demoKey = resolveKey(config.demoKey, 'MEDRELAY_DEMO_KEY');
+  const members = loadMembers(config.members ?? process.env.MEDRELAY_MEMBERS, [adminKey, operatorKey, viewerKey, demoKey]);
+  const enabled = Boolean(adminKey || operatorKey || viewerKey || demoKey || members.length);
   const secret = (config.sessionSecret ?? process.env.SESSION_SECRET ?? '').trim() ||
-    crypto.createHash('sha256').update([adminKey, operatorKey, viewerKey, 'medrelay-session'].join('|')).digest('hex');
+    crypto.randomBytes(32);
 
   const maxAttempts = Math.max(1, Number(config.maxLoginAttempts ?? 10));
   const windowMs = Math.max(1000, Number(config.loginWindowMs ?? 300000));
@@ -63,7 +66,10 @@ function createAuth(config = {}) {
 
   function checkLoginRateLimit(clientKey, now = Date.now()) {
     const entry = loginAttempts.get(clientKey);
-    if (!entry) return { allowed: true, retryAfterSeconds: 0 };
+    if (!entry) {
+      if (loginAttempts.size >= 1024) pruneExpiredAttempts(now);
+      return loginAttempts.size >= 1024 ? { allowed: false, retryAfterSeconds: Math.ceil(windowMs / 1000) } : { allowed: true, retryAfterSeconds: 0 };
+    }
     if (now >= entry.resetAt) {
       loginAttempts.delete(clientKey);
       return { allowed: true, retryAfterSeconds: 0 };
@@ -78,6 +84,7 @@ function createAuth(config = {}) {
     pruneExpiredAttempts(now);
     const entry = loginAttempts.get(clientKey);
     if (!entry || now >= entry.resetAt) {
+      if (loginAttempts.size >= 1024 && !loginAttempts.has(clientKey)) return;
       loginAttempts.set(clientKey, { count: 1, resetAt: now + windowMs });
       return;
     }
@@ -88,18 +95,27 @@ function createAuth(config = {}) {
     loginAttempts.delete(clientKey);
   }
 
+  const identities = [
+    ...[[adminKey, 'admin'], [operatorKey, 'operator'], [viewerKey, 'viewer'], [demoKey, 'demo']]
+      .filter(([key]) => key).map(([key, role]) => ({ key, principal: { role, actor: role } })),
+    ...members
+  ];
+  if (new Set(identities.map(i => i.key)).size !== identities.length) throw new Error('Duplicate access key.');
+  const byActor = new Map(identities.map(identity => [identity.principal.actor, {
+    principal: identity.principal,
+    version: crypto.createHmac('sha256', secret).update(identity.key).digest('base64url')
+  }]));
+
   function matchKey(candidate) {
     if (!candidate || !enabled) return null;
-    if (adminKey && safeEqual(candidate, adminKey)) return { role: 'admin', actor: 'admin' };
-    if (operatorKey && safeEqual(candidate, operatorKey)) return { role: 'operator', actor: 'operator' };
-    if (viewerKey && safeEqual(candidate, viewerKey)) return { role: 'viewer', actor: 'viewer' };
-    return null;
+    return identities.find(identity => safeEqual(candidate, identity.key))?.principal ?? null;
   }
 
   function signSession(session, ttlSeconds = 43200) {
     const payload = Buffer.from(JSON.stringify({
       role: session.role,
       actor: session.actor,
+      version: byActor.get(session.actor)?.version,
       exp: Date.now() + ttlSeconds * 1000
     })).toString('base64url');
     const sig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
@@ -115,8 +131,10 @@ function createAuth(config = {}) {
     if (!safeEqual(sig, expected)) return null;
     try {
       const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-      if (!data.role || !ROLE_LEVEL[data.role] || typeof data.exp !== 'number' || data.exp < Date.now()) return null;
-      return { role: data.role, actor: data.actor || data.role };
+      if (!Number.isFinite(data.exp) || data.exp <= Date.now()) return null;
+      const current = byActor.get(data.actor);
+      if (!current || current.principal.role !== data.role || current.version !== data.version) return null;
+      return current.principal;
     } catch {
       return null;
     }
@@ -136,6 +154,7 @@ function createAuth(config = {}) {
   }
 
   function hasRole(session, requiredRole) {
+    if (session?.facilities) return requiredRole === 'viewer';
     return Boolean(session && ROLE_LEVEL[session.role] >= ROLE_LEVEL[requiredRole]);
   }
 

@@ -1,10 +1,11 @@
 "use strict";
-const { plus } = require('./data');
-const { trainDemandModel, getDateMeta } = require('./demand-model');
+const { plus } = require('./dates');
+const { safetyStock } = require('./safety-stock');
+const { forecast } = require('./forecast');
+const { getDateMeta } = require('./demand-model');
 
 const sum = xs => xs.reduce((a, b) => a + b, 0);
 const mean = xs => (xs.length ? sum(xs) / xs.length : 0);
-const weekday = d => getDateMeta(d).weekday;
 const diffDays = (from, to) => Math.round(getDateMeta(to).dayNum - getDateMeta(from).dayNum);
 const key = (f, p) => f + '|' + p;
 const clamp = (n, min, max) => Math.max(min, Math.min(max, n));
@@ -24,106 +25,6 @@ function getDateWindow(start, days) {
     dateWindowCache.set(cacheKey, win);
   }
   return win;
-}
-
-/**
- * Selects the lowest-holdout-error demand model from recent history and caches predictions per date.
- */
-function forecast(history, start, { useTrained = true } = {}) {
-  const minDate = plus(start, -90);
-  const freshDate = plus(start, -14);
-  const observations = history
-    .filter(x => x.date < start && x.date >= minDate)
-    .sort((a, b) => a.date.localeCompare(b.date));
-
-  let freshCount = 0;
-  for (let i = observations.length - 1; i >= 0 && observations[i].date >= freshDate; i--) {
-    freshCount++;
-  }
-  if (freshCount < 3) return null;
-
-  const baseSlice = endIdx => {
-    const startIdx = Math.max(0, endIdx - 7);
-    let total = 0;
-    for (let i = startIdx; i < endIdx; i++) total += observations[i].quantity;
-    return total / (endIdx - startIdx);
-  };
-  const weeklySlice = (endIdx, targetDow) => {
-    let total = 0;
-    let count = 0;
-    for (let i = endIdx - 1; i >= 0 && count < 8; i--) {
-      if (weekday(observations[i].date) === targetDow) {
-        total += observations[i].quantity;
-        count++;
-      }
-    }
-    return count >= 2 ? total / count : baseSlice(endIdx);
-  };
-
-  let models = null;
-  let useWeekly = false;
-  let learned = null;
-  if (observations.length >= 28) {
-    let maErr = 0;
-    let wkErr = 0;
-    let trErr = 0;
-    const runTrained = useTrained && observations.length >= 35;
-    for (let i = observations.length - 7; i < observations.length; i++) {
-      const row = observations[i];
-      const dow = weekday(row.date);
-      maErr += Math.abs(Math.round(baseSlice(i)) - row.quantity);
-      wkErr += Math.abs(Math.round(weeklySlice(i, dow)) - row.quantity);
-      if (runTrained) {
-        const candidate = trainDemandModel(observations.slice(0, i));
-        trErr += Math.abs(candidate(row.date) - row.quantity);
-      }
-    }
-    models = {
-      movingAverageMAE: maErr / 7,
-      weekdayMAE: wkErr / 7,
-      trainedMAE: runTrained ? trErr / 7 : null,
-      holdout: 7
-    };
-    useWeekly = models.weekdayMAE < models.movingAverageMAE;
-    if (models.trainedMAE !== null && models.trainedMAE < Math.min(models.weekdayMAE, models.movingAverageMAE)) {
-      learned = trainDemandModel(observations);
-    }
-  }
-
-  const len = observations.length;
-  const recentAvg = baseSlice(len);
-  const priorEnd = Math.max(0, len - 7);
-  const priorStart = Math.max(0, len - 21);
-  let priorAvg = recentAvg;
-  if (priorEnd - priorStart >= 3) {
-    let total = 0;
-    for (let i = priorStart; i < priorEnd; i++) total += observations[i].quantity;
-    priorAvg = total / (priorEnd - priorStart);
-  }
-  const trendPct = priorAvg > 0 ? Math.round(((recentAvg - priorAvg) / priorAvg) * 100) : 0;
-
-  const baseEstimate = useWeekly ? null : Math.max(0, Math.round(recentAvg));
-  const predCache = new Map();
-  const predict = d => {
-    let val = predCache.get(d);
-    if (val === undefined) {
-      val = learned
-        ? learned(d)
-        : useWeekly
-          ? Math.max(0, Math.round(weeklySlice(len, weekday(d))))
-          : baseEstimate;
-      predCache.set(d, val);
-    }
-    return val;
-  };
-
-  return {
-    method: learned ? 'Regularized trend and weekday model' : useWeekly ? 'Weekday demand model' : '7-observation moving average',
-    observations: len,
-    models,
-    trendPct,
-    predict
-  };
 }
 
 /**
@@ -207,9 +108,9 @@ function project(group, start, days, { remove, arrival, demandMultiplier = 1 } =
   };
 }
 
-function findMaxFeasibleTransfer(source, targetGroup, lot, arrival, current, baseline, start, days, demandMultiplier) {
+function findMaxFeasibleTransfer(source, targetGroup, lot, arrival, current, baseline, start, days, demandMultiplier, capacity) {
   let low = 1;
-  let high = Math.min(lot.quantity, current.unmet);
+  let high = Math.min(lot.quantity, current.unmet, capacity);
   let best = null;
   const baselineExpired = sum(baseline.expired.map(r => r.quantity));
   const currentExpired = sum(current.expired.map(r => r.quantity));
@@ -234,6 +135,9 @@ function findMaxFeasibleTransfer(source, targetGroup, lot, arrival, current, bas
       quantity,
       prevented,
       savedExpiry: baselineExpired + currentExpired - sum(donor.expired.map(r => r.quantity)) - sum(rec.expired.map(r => r.quantity)),
+      donorBeforeDispatch: sum(source.stock.filter(b => b.expiry >= start).map(b => b.quantity)),
+      recipientAfterConsumptionWithoutTransfer: current.rows[diffDays(start, arrival)].remaining,
+      recipientAfterConsumptionWithTransfer: rec.rows[diffDays(start, arrival)].remaining,
       donorMinimum: Math.min(...donor.rows.map(r => r.remaining))
     };
   }
@@ -241,7 +145,7 @@ function findMaxFeasibleTransfer(source, targetGroup, lot, arrival, current, bas
 }
 
 function hasLotConflict(targetGroup, lot) {
-  return targetGroup.stock.some(ex => ex.lot === lot.lot && ex.expiry !== lot.expiry) ||
+  return targetGroup.quarantinedLots.has(lot.lot) || targetGroup.stock.some(ex => ex.lot === lot.lot && ex.expiry !== lot.expiry) ||
     targetGroup.incoming.some(ex => ex.lot === lot.lot && ex.expiry !== lot.expiry);
 }
 
@@ -249,6 +153,8 @@ function isBetterOffer(candidate, best) {
   if (!best) return true;
   if (candidate.prevented !== best.prevented) return candidate.prevented > best.prevented;
   if (candidate.savedExpiry !== best.savedExpiry) return candidate.savedExpiry > best.savedExpiry;
+  if (candidate.simulatedCostCents !== null && best.simulatedCostCents !== null &&
+      candidate.simulatedCostCents !== best.simulatedCostCents) return candidate.simulatedCostCents < best.simulatedCostCents;
   return candidate.arrival < best.arrival;
 }
 
@@ -276,6 +182,14 @@ function evaluateDonors(alert, targetGroup, before, groups, facilities, routeMap
       evaluatedDonors.push({ facility: fac.code, onHand, transitDays, arrival, eligible: false, reason: 'Transit (' + transitDays + 'd) arrives after first shortage (' + before.firstShort + ')' });
       continue;
     }
+    if (source.medicine?.handling === 'cold-chain' && route.handling !== 'cold-chain') {
+      evaluatedDonors.push({ facility: fac.code, onHand, eligible: false, reason: 'Route lacks required cold-chain handling' });
+      continue;
+    }
+    if (route.capacity === 0) {
+      evaluatedDonors.push({ facility: fac.code, onHand, eligible: false, reason: 'Route capacity fully committed for departure date' });
+      continue;
+    }
     if (!source.f) {
       evaluatedDonors.push({ facility: fac.code, onHand, transitDays, arrival, eligible: false, reason: 'Insufficient demand history (<3 recent observations) to verify safe surplus' });
       continue;
@@ -300,15 +214,19 @@ function evaluateDonors(alert, targetGroup, before, groups, facilities, routeMap
     let lotConflictReason = null;
     for (const lot of source.stock) {
       if (!lot.quantity) continue;
-      if (lot.expiry < arrival) {
-        lotConflictReason = 'Available lot(s) expire before arrival (' + arrival + ')';
+      if (route.rejectedLots.has(key(alert.product, lot.lot))) {
+        lotConflictReason = 'Lot declined for this route and departure date';
+        continue;
+      }
+      if (diffDays(arrival, lot.expiry) < (route.minShelfDays ?? 0)) {
+        lotConflictReason = 'Insufficient remaining shelf life at arrival (' + arrival + ')';
         continue;
       }
       if (hasLotConflict(targetGroup, lot)) {
-        lotConflictReason = 'Lot ID collision with different expiry at destination';
+        lotConflictReason = 'Destination lot is quarantined or has a different expiry';
         continue;
       }
-      const feasible = findMaxFeasibleTransfer(source, targetGroup, lot, arrival, before, baseline, start, days, demandMultiplier);
+      const feasible = findMaxFeasibleTransfer(source, targetGroup, lot, arrival, before, baseline, start, days, demandMultiplier, route.capacity ?? Infinity);
       if (feasible) {
         maxTransfer = Math.max(maxTransfer, feasible.quantity);
         const offer = {
@@ -319,6 +237,9 @@ function evaluateDonors(alert, targetGroup, before, groups, facilities, routeMap
           expiry: lot.expiry,
           arrival,
           transitDays,
+          departure: start,
+          shelfLifeAtArrival: diffDays(arrival, lot.expiry),
+          simulatedCostCents: route.costPerUnitCents === undefined ? null : route.costPerUnitCents * feasible.quantity,
           ...feasible,
           reserve: source.policy.reserve
         };
@@ -337,28 +258,30 @@ function evaluateDonors(alert, targetGroup, before, groups, facilities, routeMap
 
 function initializeGroups(s, start, asOf, demandMultiplier) {
   const dayOffset = Math.max(0, diffDays(asOf, start));
+  const medicines = new Map((s.products || []).map(p => [p.code, p]));
   const groups = new Map();
   const group = (facility, product) => {
     const id = key(facility, product);
     let g = groups.get(id);
     if (!g) {
-      g = { facility, product, stock: [], incoming: [], history: [], policy: null, reservedOutbound: 0 };
+      g = { facility, product, medicine: medicines.get(product), stock: [], quarantinedLots: new Set(), incoming: [], history: [], policy: null, reservedOutbound: 0 };
       groups.set(id, g);
     }
     return g;
   };
 
-  for (const f of s.facilities || []) {
-    for (const prod of s.products || []) group(f.code, prod.code);
-  }
   for (const p of s.policies) group(p.facility, p.product).policy = p;
-  for (const b of s.batches) group(b.facility, b.product).stock.push({ ...b });
-  for (const d of s.demand) group(d.facility, d.product).history.push(d);
+  for (const batch of s.batches) {
+    const g = group(batch.facility, batch.product);
+    if (batch.stockStatus === 'quarantined') g.quarantinedLots.add(batch.lot);
+    else g.stock.push({ ...batch });
+  }
+  for (const d of s.demand) group(d.facility, d.product).history.push(d.unmetDemand ? { ...d, quantity: d.quantity + d.unmetDemand } : d);
 
   const overdue = [];
   for (const x of s.inbound) {
     if (x.arrival < asOf) overdue.push({ ref: x.ref, arrival: x.arrival, facility: x.facility, product: x.product, quantity: x.quantity });
-    else group(x.facility, x.product).incoming.push(x);
+    else if (!group(x.facility, x.product).quarantinedLots.has(x.lot)) group(x.facility, x.product).incoming.push(x);
   }
   for (const t of s.transfers) {
     if (t.status !== 'approved') continue;
@@ -367,12 +290,13 @@ function initializeGroups(s, start, asOf, demandMultiplier) {
     const lot = gFrom.stock.find(b => b.lot === t.lot);
     if (lot) lot.quantity = Math.max(0, lot.quantity - t.quantity);
     if (t.arrival < asOf) overdue.push({ ref: t.id, arrival: t.arrival, facility: t.to, product: t.product, quantity: t.quantity });
-    else group(t.to, t.product).incoming.push({ ...t, lot: t.lot });
+    else if (!group(t.to, t.product).quarantinedLots.has(t.lot)) group(t.to, t.product).incoming.push({ ...t, lot: t.lot });
   }
 
   // Advance only the preview copy. Consume intervening demand, add scheduled
   // arrivals and remove expired units. Never count a scheduled arrival twice.
   for (const g of groups.values()) {
+    if (g.policy?.servicePercent) g.policy = { ...g.policy, reserve: safetyStock(g.history, asOf, g.policy) };
     g.f = forecast(g.history, asOf);
     if (!dayOffset) continue;
     const projectedStart = project({ ...g, f: g.f ?? { predict: () => 0 } }, asOf, dayOffset, { demandMultiplier });
@@ -398,6 +322,12 @@ function collectExpiriesAndAlerts(groups, start, days, expiryHorizon, demandMult
   const expiryCutoff = plus(start, 30);
 
   for (const g of groups.values()) {
+    const usable = g.stock.filter(b => b.expiry >= start && b.quantity > 0);
+    g.inventory = {
+      onHand: sum(usable.map(b => b.quantity)),
+      earliestExpiry: usable.reduce((date, b) => !date || b.expiry < date ? b.expiry : date, null),
+      expiringWithin30: sum(usable.filter(b => b.expiry <= expiryCutoff).map(b => b.quantity))
+    };
     const groupExpiries = [];
     for (const b of [...g.stock, ...(g.previewExpired ?? [])]) {
       if (!b.quantity || b.expiry > expiryCutoff) continue;
@@ -441,6 +371,10 @@ function collectExpiriesAndAlerts(groups, start, days, expiryHorizon, demandMult
         facility: g.facility,
         product: g.product,
         firstShort: p.firstShort,
+        history: g.history.filter(r => r.date < start).sort((a, b) => a.date.localeCompare(b.date)).slice(-14)
+          .map(r => ({ date: r.date, consumed: r.quantity - (r.unmetDemand ?? 0), unmet: r.unmetDemand ?? null })),
+        nextArrival: g.incoming.reduce((day, row) => !day || row.arrival < day ? row.arrival : day, null),
+        criticality: g.medicine?.criticality ?? 'standard',
         unmet: p.unmet,
         timeline: p.rows,
         method: g.f.method,
@@ -456,12 +390,22 @@ function collectExpiriesAndAlerts(groups, start, days, expiryHorizon, demandMult
   return { expiry, unforecast, alerts, projected };
 }
 
-function matchTransfersForAlerts(alerts, groups, projected, facilities, routes, start, days, demandMultiplier, transitOffset) {
+function matchTransfersForAlerts(alerts, groups, projected, facilities, routes, transfers, start, days, demandMultiplier, transitOffset) {
   const proposals = [];
   const routesByDestination = new Map();
   for (const r of routes) {
     if (!routesByDestination.has(r.to)) routesByDestination.set(r.to, new Map());
-    routesByDestination.get(r.to).set(r.from, r);
+    routesByDestination.get(r.to).set(r.from, { ...r, rejectedLots: new Set() });
+  }
+  for (const transfer of transfers) {
+    if (transfer.status === 'rejected') {
+      const route = routesByDestination.get(transfer.to)?.get(transfer.from);
+      if (route && transfer.departure === start) route.rejectedLots.add(key(transfer.product, transfer.lot));
+      continue;
+    }
+    if (transfer.status === 'cancelled' || (transfer.departure ?? plus(transfer.arrival, -transfer.transitDays)) !== start) continue;
+    const route = routesByDestination.get(transfer.to)?.get(transfer.from);
+    if (route?.capacity !== undefined) route.capacity = Math.max(0, route.capacity - transfer.quantity);
   }
   const baselineCache = new Map();
 
@@ -474,44 +418,13 @@ function matchTransfersForAlerts(alerts, groups, projected, facilities, routes, 
 
     let current = before;
     for (let pass = 0; current.unmet > 0 && pass < 10; pass++) {
-      let best = pass === 0 ? bestOffer : null;
-      if (pass > 0) {
-        for (const route of routeMap.values()) {
-          const source = groups.get(key(route.from, a.product));
-          const transitDays = Math.max(1, route.days + transitOffset);
-          const arrival = plus(start, transitDays);
-          if (!source?.f || !source.policy || arrival > current.firstShort) continue;
-
-          const sourceKey = key(source.facility, source.product);
-          let baseline = baselineCache.get(sourceKey);
-          if (!baseline) {
-            baseline = project(source, start, days, { demandMultiplier });
-            baselineCache.set(sourceKey, baseline);
-          }
-          if (baseline.unmet || baseline.rows.some(r => r.remaining < source.policy.reserve)) continue;
-
-          for (const lot of source.stock) {
-            if (lot.expiry < arrival || !lot.quantity || hasLotConflict(g, lot)) continue;
-            const feasible = findMaxFeasibleTransfer(source, g, lot, arrival, current, baseline, start, days, demandMultiplier);
-            if (!feasible) continue;
-
-            const offer = {
-              from: source.facility,
-              to: a.facility,
-              product: a.product,
-              lot: lot.lot,
-              expiry: lot.expiry,
-              arrival,
-              transitDays,
-              ...feasible,
-              reserve: source.policy.reserve
-            };
-            if (isBetterOffer(offer, best)) best = offer;
-          }
-        }
-      }
+      const best = pass === 0 ? bestOffer : evaluateDonors(
+        a, g, current, groups, facilities, routeMap, baselineCache, start, days, demandMultiplier, transitOffset
+      ).bestOffer;
       if (!best) break;
       proposals.push(best);
+      const route = routeMap.get(best.from);
+      if (route.capacity !== undefined) route.capacity -= best.quantity;
       const donorGroup = groups.get(key(best.from, best.product));
       donorGroup.stock.find(b => b.lot === best.lot && b.expiry === best.expiry).quantity -= best.quantity;
       baselineCache.delete(key(best.from, best.product));
@@ -587,7 +500,7 @@ function annotateExpiryActions(expiry, groups, proposals, start, expiryHorizon, 
 function buildMatrixAndProcurement(groups, projected, proposals, expiry, start, days, demandMultiplier) {
   const matrix = [];
   const procurementPlan = [];
-  const expiryCutoff = plus(start, 30);
+
 
   const proposedInByKey = new Map();
   const proposedOutByKey = new Map();
@@ -605,14 +518,10 @@ function buildMatrixAndProcurement(groups, projected, proposals, expiry, start, 
 
   for (const g of groups.values()) {
     const gKey = key(g.facility, g.product);
-    const usableLots = g.stock.filter(b => b.expiry >= start && b.quantity > 0).sort((a, b) => a.expiry.localeCompare(b.expiry));
-    const onHand = sum(usableLots.map(b => b.quantity));
-    const inboundQty = sum(g.incoming.filter(x => !x.from).map(x => x.quantity));
+    const { onHand, earliestExpiry, expiringWithin30 } = g.inventory;
+    const inboundQty = sum(g.incoming.filter(x => !x.from || x.status === 'approved').map(x => x.quantity));
     const proposedInQty = proposedInByKey.get(gKey) ?? 0;
     const proposedOutQty = proposedOutByKey.get(gKey) ?? 0;
-    const earliestExpiry = usableLots[0]?.expiry ?? null;
-    const expiringWithin30 = sum(usableLots.filter(b => b.expiry <= expiryCutoff).map(b => b.quantity));
-
     let avgDailyDemand = null;
     let daysOfCover = null;
     let status = 'insufficient-data';
@@ -621,7 +530,7 @@ function buildMatrixAndProcurement(groups, projected, proposals, expiry, start, 
     if (g.f) {
       const baseProj = projected.get(gKey);
       avgDailyDemand = Number(mean(baseProj.rows.map(r => r.demand)).toFixed(2));
-      daysOfCover = avgDailyDemand > 0 ? Number((onHand / avgDailyDemand).toFixed(1)) : onHand > 0 ? 99 : 0;
+      daysOfCover = avgDailyDemand > 0 ? Number((onHand / avgDailyDemand).toFixed(1)) : null;
       firstShort = baseProj.firstShort;
 
       if (firstShort) status = diffDays(start, firstShort) <= 4 ? 'stockout-imminent' : 'critical';
@@ -640,22 +549,14 @@ function buildMatrixAndProcurement(groups, projected, proposals, expiry, start, 
         const unmetFromDelivery = sum(afterProj.rows.filter(r => r.date >= deliveryDate).map(r => r.unmet));
         const endRemaining = afterProj.rows[afterProj.rows.length - 1]?.remaining ?? 0;
         const reserveDeficit = Math.max(0, g.policy.reserve - endRemaining);
-        const reorderPoint = Math.round(g.policy.reserve + avgDailyDemand * g.policy.leadDays);
-
-        let recommendedQty = unmetFromDelivery + reserveDeficit;
-        if (recommendedQty === 0 && daysOfCover !== null && daysOfCover <= g.policy.leadDays + 3) {
-          recommendedQty = Math.max(0, Math.round(avgDailyDemand * 7 + g.policy.reserve - endRemaining));
-        }
-        const orderByOffset = daysOfCover !== null ? Math.max(0, Math.floor(daysOfCover - g.policy.leadDays)) : 0;
-        const orderByDate = plus(start, orderByOffset);
-        const urgency =
-          unmetBeforeDelivery > 0 || unmetFromDelivery > 0
-            ? 'critical'
-            : recommendedQty > 0 && orderByOffset === 0
-              ? 'order-now'
-              : recommendedQty > 0
-                ? 'upcoming'
-                : 'healthy';
+        const leadDemand = sum(afterProj.rows.slice(0, g.policy.leadDays).map(row => row.demand));
+        const reorderPoint = leadDemand + g.policy.reserve;
+        const residual = unmetFromDelivery + reserveDeficit;
+        const packSize = g.policy.packSize ?? 1;
+        const recommendedQty = residual ? Math.ceil(Math.max(residual, g.policy.minimumOrder ?? 0) / packSize) * packSize : 0;
+        // Delivery and residual demand both assume an order placed at the forecast origin.
+        const orderByDate = start;
+        const urgency = unmetBeforeDelivery || unmetFromDelivery ? 'critical' : recommendedQty ? 'order-now' : 'healthy';
 
         procurementPlan.push({
           facility: g.facility,
@@ -668,6 +569,8 @@ function buildMatrixAndProcurement(groups, projected, proposals, expiry, start, 
           reserve: g.policy.reserve,
           leadDays: g.policy.leadDays,
           reorderPoint,
+          residual,
+          packSize,
           deliveryDate,
           orderByDate,
           recommendedQty,
@@ -820,15 +723,15 @@ function analyze(s, start, days = 14, focus, options = {}) {
   const transitOffset = clamp(Math.round(Number(options.transitOffset ?? 0) || 0), 0, 30);
   const asOf = options.asOf ?? start;
   const dayOffset = Math.max(0, diffDays(asOf, start));
-  const expiryHorizon = Math.max(days, 30);
+  const expiryHorizon = Math.max(days, 31);
 
   const { groups, overdue } = initializeGroups(s, start, asOf, demandMultiplier);
   const { expiry, unforecast, alerts, projected } = collectExpiriesAndAlerts(groups, start, days, expiryHorizon, demandMultiplier);
 
   const favored = a => (focus && a.facility === focus.to && a.product === focus.product ? 0 : 1);
-  alerts.sort((a, b) => favored(a) - favored(b) || a.firstShort.localeCompare(b.firstShort) || b.unmet - a.unmet || a.facility.localeCompare(b.facility));
+  alerts.sort((a, b) => favored(a) - favored(b) || a.firstShort.localeCompare(b.firstShort) || Number(b.criticality === 'critical') - Number(a.criticality === 'critical') || b.unmet - a.unmet || a.facility.localeCompare(b.facility));
 
-  const proposals = matchTransfersForAlerts(alerts, groups, projected, s.facilities || [], s.routes, start, days, demandMultiplier, transitOffset);
+  const proposals = matchTransfersForAlerts(alerts, groups, projected, s.facilities || [], s.routes, s.transfers ?? [], start, days, demandMultiplier, transitOffset);
   annotateExpiryActions(expiry, groups, proposals, start, expiryHorizon, demandMultiplier);
   expiry.sort((a, b) => a.daysToExpiry - b.daysToExpiry || (b.projectedWaste ?? 0) - (a.projectedWaste ?? 0));
 

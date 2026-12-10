@@ -7,6 +7,39 @@
   },
   "scripts": {
     "start": "node server.js",
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "build": "node scripts/build.js",
+    "cf:dev": "wrangler dev",
+    "cf:check": "wrangler deploy --dry-run",
+    "lint": "eslint .",
+    "a11y": "node scripts/accessibility.mjs",
+    "coverage": "node --test --experimental-test-coverage --test-coverage-lines=95 test/*.test.js",
+    "test:worker": "npm run build && node scripts/worker-smoke.mjs",
+    "typecheck": "tsc --allowJs --checkJs --noEmit --target ES2022 --module node16 --moduleResolution node16 --skipLibCheck src/forecast.js src/demand-model.js src/dates.js src/safety-stock.js",
+    "format:check": "prettier --check cloudflare/worker.mjs scripts/accessibility.mjs scripts/worker-smoke.mjs eslint.config.mjs",
+    "mutation": "stryker run",
+    "coverage:runtime": "node scripts/runtime-coverage.js"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@eslint/js": "10.0.1",
+    "@stryker-mutator/core": "10.1.1",
+    "chrome-launcher": "1.2.3",
+    "eslint": "10.16.0",
+    "globals": "17.15.0",
+    "istanbul-lib-coverage": "3.2.2",
+    "istanbul-lib-instrument": "6.0.3",
+    "istanbul-lib-report": "3.0.1",
+    "istanbul-reports": "3.2.0",
+    "lighthouse": "13.7.0",
+    "playwright": "1.65.2",
+    "prettier": "3.10.2",
+    "typescript": "7.0.2",
+    "wrangler": "4.172.1"
+  },
+  "overrides": {
+    "@stryker-mutator/core": {
+      "minimatch": "^11.0.8"
+    }
   }
 }
